@@ -75,8 +75,11 @@ async function copyText(text, okMsg) {
     document.body.appendChild(ta);
     ta.select();
     try {
-      document.execCommand("copy");
-      showToast(okMsg);
+      if (document.execCommand("copy")) {
+        showToast(okMsg);
+      } else {
+        showToast("复制失败，请手动选择复制", true);
+      }
     } catch {
       showToast("复制失败，请手动选择复制", true);
     }
@@ -131,6 +134,23 @@ async function translate() {
     const reader = resp.body.getReader();
     const decoder = new TextDecoder();
     let buffer = "";
+    const handleLine = (line) => {
+      const t = line.trim();
+      if (!t.startsWith("data:")) return;
+      const data = t.slice(5).trim();
+      if (data === "[DONE]") return;
+      try {
+        const json = JSON.parse(data);
+        const delta =
+          json.choices && json.choices[0] && json.choices[0].delta
+            ? json.choices[0].delta.content || ""
+            : "";
+        if (delta) {
+          translated += delta;
+          renderOutput(translated);
+        }
+      } catch { /* 忽略无效的数据块 */ }
+    };
     for (;;) {
       const { done, value } = await reader.read();
       if (done) break;
@@ -138,24 +158,10 @@ async function translate() {
       buffer += decoder.decode(value, { stream: true });
       const lines = buffer.split("\n");
       buffer = lines.pop();
-      for (const line of lines) {
-        const t = line.trim();
-        if (!t.startsWith("data:")) continue;
-        const data = t.slice(5).trim();
-        if (data === "[DONE]") continue;
-        try {
-          const json = JSON.parse(data);
-          const delta =
-            json.choices && json.choices[0] && json.choices[0].delta
-              ? json.choices[0].delta.content || ""
-              : "";
-          if (delta) {
-            translated += delta;
-            renderOutput(translated);
-          }
-        } catch { /* 忽略不完整的数据块 */ }
-      }
+      for (const line of lines) handleLine(line);
     }
+    buffer += decoder.decode();
+    if (buffer) handleLine(buffer);
     if (!translated) {
       showToast("未收到译文，请重试", true);
     }
@@ -184,24 +190,14 @@ let activePointerId = null; // 多点触控过滤：只响应第一根手指
 let voiceStarting = false;
 let cancelVoiceStart = false;
 let voice = null; // 录音会话状态
-let micStream = null; // 麦克风流常驻复用：授权一次，页面生命周期内不再重复弹权限
-let sharedAudioCtx = null; // 常驻 AudioContext：在 pointerdown 手势内创建/恢复（iOS 要求）
+let sharedAudioCtx = null; // 在 pointerdown 手势内创建/恢复（iOS 要求）
 
-async function getMicStream() {
-  if (
-    micStream &&
-    micStream.active &&
-    micStream.getAudioTracks().some((t) => t.readyState === "live")
-  ) {
-    return micStream;
-  }
-  micStream = await navigator.mediaDevices.getUserMedia({
+function getMicStream() {
+  return navigator.mediaDevices.getUserMedia({
     audio: { channelCount: 1, echoCancellation: true, noiseSuppression: true },
   });
-  return micStream;
 }
 
-// 仅在用户手势上下文（pointerdown）中调用：创建并 resume 常驻 AudioContext
 function getSharedAudioCtx() {
   if (typeof AudioContext === "undefined") return null;
   if (!sharedAudioCtx || sharedAudioCtx.state === "closed") {
@@ -217,61 +213,48 @@ function getSharedAudioCtx() {
   return sharedAudioCtx;
 }
 
-/* ---- 语音预热：pointerdown 即开始，争取 500ms 阈值到时直接进"聆听" ---- */
+function closeAudioCtx(ctx) {
+  if (!ctx) return;
+  if (sharedAudioCtx === ctx) sharedAudioCtx = null;
+  if (ctx.state !== "closed") ctx.close().catch(() => {});
+}
+
+/* ---- 语音预热：只预先建连和加载模块，麦克风在确认长按后才申请 ---- */
 let voicePrep = null; // { ws, openP, workletP, error, cancelled }
 
 function prepareVoice() {
   if (voicePrep || voice || voiceStarting || translating) return;
   const ws = new WebSocket(ASR_URL);
   ws.binaryType = "arraybuffer";
-  voicePrep = {
+  const prep = {
     ws,
     openP: null,
     workletP: null,
     error: null,
     cancelled: false,
-    wsReady: false,
   };
-  voicePrep.openP = new Promise((resolve, reject) => {
+  voicePrep = prep;
+  prep.openP = new Promise((resolve, reject) => {
     ws.addEventListener("open", resolve, { once: true });
     ws.addEventListener("error", reject, { once: true });
   });
-  voicePrep.openP
-    .then(() => { if (voicePrep) voicePrep.wsReady = true; })
-    .catch((e) => { if (voicePrep) voicePrep.error = e; });
+  prep.openP.catch((e) => { prep.error = e; });
 
-  // 麦克风：只有已授权过才预热（避免单击翻译的用户被权限弹窗打扰）
-  (async () => {
-    if (micStream) return; // 常驻流已在，零成本
-    try {
-      if (navigator.permissions && navigator.permissions.query) {
-        const st = await navigator.permissions.query({ name: "microphone" });
-        if (st.state !== "granted") return;
-      }
-    } catch {
-      return; // 查询能力缺失则不预热，按阈值时申请
-    }
-    try {
-      await getMicStream();
-    } catch (e) {
-      if (voicePrep) voicePrep.error = e;
-    }
-  })();
-
-  // worklet 模块预载（无副作用）
   const ctx = sharedAudioCtx;
   if (ctx && ctx.audioWorklet) {
-    voicePrep.workletP = ctx.audioWorklet
-      .addModule("recorder-worklet.js?v=20260922")
-      .catch((e) => { if (voicePrep) voicePrep.error = e; });
+    prep.workletP = ctx.audioWorklet
+      .addModule("recorder-worklet.js?v=20261122")
+      .catch((e) => { prep.error = e; });
   }
 }
 
 function discardVoicePrep() {
-  if (!voicePrep) return;
-  voicePrep.cancelled = true;
-  try { voicePrep.ws.close(); } catch { /* 忽略 */ }
+  const prep = voicePrep;
   voicePrep = null;
+  if (!prep) return;
+  prep.cancelled = true;
+  try { prep.ws.close(); } catch { /* 忽略 */ }
+  if (!voice && !voiceStarting) closeAudioCtx(sharedAudioCtx);
 }
 
 function setVoiceUI(active, label) {
@@ -321,26 +304,35 @@ function drainChunks(v, flushAll) {
   }
 }
 
-function stopLocalAudio() {
-  if (!voice) return;
-  clearInterval(voice.countTimer);
-  try { voice.node && voice.node.disconnect(); } catch { /* 忽略 */ }
-  try { voice.gain && voice.gain.disconnect(); } catch { /* 忽略 */ }
-  // 麦克风轨道与 AudioContext 均常驻复用，不在此关闭
+function stopLocalAudio(session) {
+  if (!session) return;
+  clearInterval(session.countTimer);
+  session.countTimer = null;
+  for (const key of ["source", "node", "gain"]) {
+    try { session[key] && session[key].disconnect(); } catch { /* 忽略 */ }
+    session[key] = null;
+  }
+  const stream = session.stream;
+  session.stream = null;
+  if (stream) stream.getTracks().forEach((track) => track.stop());
+  const audioCtx = session.audioCtx;
+  session.audioCtx = null;
+  closeAudioCtx(audioCtx);
 }
 
-function cleanupVoice() {
-  stopLocalAudio();
-  voice = null;
+function cleanupVoice(session) {
+  if (!session) return;
+  stopLocalAudio(session);
+  if (voice === session) voice = null;
 }
 
 // 结束：填入最终文本并自动翻译；abnormal=true 表示异常结束
-function finalizeVoice(abnormal) {
-  if (!voice || voice.done) return;
-  voice.done = true;
-  const text = (voice.latestText || "").trim();
-  try { voice.ws.close(); } catch { /* 忽略 */ }
-  cleanupVoice();
+function finalizeVoice(abnormal, session = voice) {
+  if (!session || session !== voice || session.done) return;
+  session.done = true;
+  const text = (session.latestText || "").trim();
+  try { session.ws && session.ws.close(); } catch { /* 忽略 */ }
+  cleanupVoice(session);
   setVoiceUI(false);
   if (text) {
     input.value = text;
@@ -352,26 +344,35 @@ function finalizeVoice(abnormal) {
 }
 
 function stopVoice(cancelled) {
-  if (voiceStarting && !voice) {
-    cancelVoiceStart = true; // 启动流程中松手：标记取消
-    return;
-  }
-  if (!voice || voice.finishing) return;
-  voice.finishing = true;
-  btnTranslate.textContent = "识别中…";
-  stopLocalAudio();
-  if (cancelled) {
-    voice.cancelled = true;
-    try { voice.ws.close(); } catch { /* 忽略 */ }
-    cleanupVoice();
+  if (voiceStarting) {
+    cancelVoiceStart = true;
+    const starting = voice;
+    if (starting) {
+      starting.cancelled = true;
+      starting.done = true;
+      try { starting.ws && starting.ws.close(); } catch { /* 忽略 */ }
+      cleanupVoice(starting);
+    }
     setVoiceUI(false);
     return;
   }
-  drainChunks(voice, true); // 尾包音频
-  if (voice.ws.readyState === 1) {
-    voice.ws.send(JSON.stringify({ type: "stop" }));
+  const session = voice;
+  if (!session || session.finishing) return;
+  session.finishing = true;
+  btnTranslate.textContent = "识别中…";
+  stopLocalAudio(session);
+  if (cancelled) {
+    session.cancelled = true;
+    try { session.ws && session.ws.close(); } catch { /* 忽略 */ }
+    cleanupVoice(session);
+    setVoiceUI(false);
+    return;
+  }
+  drainChunks(session, true); // 尾包音频
+  if (session.ws && session.ws.readyState === 1) {
+    session.ws.send(JSON.stringify({ type: "stop" }));
   } else {
-    finalizeVoice(true);
+    finalizeVoice(true, session);
   }
 }
 
@@ -379,28 +380,40 @@ async function startVoice() {
   if (voice || voiceStarting || translating) return;
   voiceStarting = true;
   cancelVoiceStart = false;
-  // 接管 pointerdown 时的预热成果（WS 建连 / 麦克风 / worklet）
   const prep = voicePrep;
   voicePrep = null;
-  setVoiceUI(true, prep && prep.wsReady && !prep.error ? "正在聆听…" : "准备中…");
+  const session = {
+    ws: null, stream: null, audioCtx: sharedAudioCtx, source: null, node: null, gain: null,
+    pending: [], pendingLen: 0, latestText: "",
+    pcmCarry: new Float32Array(0),
+    finishing: false, done: false, cancelled: false, countTimer: null,
+    startTs: Date.now(), ratio: 1,
+  };
+  voice = session;
+  setVoiceUI(true, "准备中…");
+  const startCancelled = () =>
+    voice !== session || session.done || session.finishing || cancelVoiceStart;
   try {
-    // 1. 先取麦克风权限（拒绝则直接复位；流常驻，后续不再弹权限）
     let stream;
     try {
       stream = await getMicStream();
     } catch {
-      setVoiceUI(false);
-      showToast("无法访问麦克风，请检查浏览器权限设置", true);
+      const shouldNotify = voice === session && !session.done && !cancelVoiceStart;
       if (prep) { try { prep.ws.close(); } catch { /* 忽略 */ } }
+      cleanupVoice(session);
+      if (shouldNotify) {
+        setVoiceUI(false);
+        showToast("无法访问麦克风，请检查浏览器权限设置", true);
+      }
       return;
     }
-    if (cancelVoiceStart) {
-      setVoiceUI(false);
+    session.stream = stream;
+    if (startCancelled()) {
+      stopLocalAudio(session);
       if (prep) { try { prep.ws.close(); } catch { /* 忽略 */ } }
       return;
     }
 
-    // 2. 连接 ASR 代理：优先复用预热的连接，预热失败则新建
     let ws, openP;
     if (prep && !prep.cancelled && !prep.error) {
       ws = prep.ws;
@@ -414,101 +427,94 @@ async function startVoice() {
         ws.addEventListener("error", reject, { once: true });
       });
     }
-    voice = {
-      ws, node: null, gain: null,
-      pending: [], pendingLen: 0, latestText: "",
-      pcmCarry: new Float32Array(0),
-      finishing: false, done: false, cancelled: false, countTimer: null,
-      startTs: Date.now(), ratio: 1,
-    };
+    session.ws = ws;
 
     ws.onmessage = (e) => {
-      if (!voice) return;
+      if (voice !== session || session.done) return;
       let msg;
       try { msg = JSON.parse(e.data); } catch { return; }
       if (msg.error) {
         showToast(msg.error, true);
-        finalizeVoice(true);
+        finalizeVoice(true, session);
         return;
       }
       if (msg.type === "timeout") {
-        // 服务端已达 60s：停止采集、进入收尾，等待最终结果
-        if (!voice.finishing) {
-          voice.finishing = true;
+        if (!session.finishing) {
+          session.finishing = true;
           btnTranslate.textContent = "识别中…";
-          stopLocalAudio();
+          stopLocalAudio(session);
         }
         return;
       }
       if (typeof msg.text === "string" && msg.text) {
-        voice.latestText = msg.text;
-        input.value = msg.text; // 实时上屏
+        session.latestText = msg.text;
+        input.value = msg.text;
         refreshMeta();
       }
-      if (msg.final) finalizeVoice(false);
+      if (msg.final) finalizeVoice(false, session);
     };
-    ws.onerror = () => finalizeVoice(true);
-    ws.onclose = () => finalizeVoice(true);
+    ws.onerror = () => finalizeVoice(true, session);
+    ws.onclose = () => finalizeVoice(true, session);
 
-    await openP; // 预热过的连接通常已完成握手，此处零等待
-    // 启动窗口检查点：松手/取消/异常后不再继续搭建
-    if (!voice || voice.done || cancelVoiceStart) {
+    await openP;
+    if (startCancelled()) {
       try { ws.close(); } catch { /* 忽略 */ }
+      stopLocalAudio(session);
       return;
     }
 
-    // 3. 音频采集管线（AudioContext 常驻，已在 pointerdown 手势中创建/恢复）
     const audioCtx = sharedAudioCtx || getSharedAudioCtx();
+    session.audioCtx = audioCtx;
     if (!audioCtx || !audioCtx.audioWorklet) {
       throw new Error("unsupported");
     }
-    await audioCtx.resume(); // 幂等
+    await audioCtx.resume();
     if (prep && prep.workletP) {
-      await prep.workletP; // 预热过的模块加载通常已完成
+      await prep.workletP;
       if (prep.error) throw prep.error;
     } else {
-      await audioCtx.audioWorklet.addModule("recorder-worklet.js?v=20260922");
+      await audioCtx.audioWorklet.addModule("recorder-worklet.js?v=20261122");
     }
-    if (!voice || voice.done || cancelVoiceStart) {
+    if (startCancelled()) {
+      stopLocalAudio(session);
       return;
     }
     const source = audioCtx.createMediaStreamSource(stream);
     const node = new AudioWorkletNode(audioCtx, "recorder");
     const gain = audioCtx.createGain(); // 静音挂载，驱动 worklet 运行
+    session.source = source;
+    session.node = node;
+    session.gain = gain;
     gain.gain.value = 0;
     source.connect(node);
     node.connect(gain);
     gain.connect(audioCtx.destination);
 
-    voice.node = node;
-    voice.gain = gain;
-    voice.ratio = audioCtx.sampleRate / 16000;
-    voice.startTs = Date.now();
+    session.ratio = audioCtx.sampleRate / 16000;
+    session.startTs = Date.now();
 
     node.port.onmessage = (e) => {
-      if (!voice || voice.finishing || !voice.ws || voice.ws.readyState !== 1) return;
-      pushAudio(voice, e.data);
+      if (voice !== session || session.finishing || !session.ws || session.ws.readyState !== 1) return;
+      pushAudio(session, e.data);
     };
 
     btnTranslate.textContent = "正在聆听…";
-    voice.countTimer = setInterval(() => {
-      if (!voice) return;
-      const elapsed = Date.now() - voice.startTs;
+    session.countTimer = setInterval(() => {
+      if (voice !== session || session.done || session.finishing) return;
+      const elapsed = Date.now() - session.startTs;
       const remain = Math.max(0, Math.ceil((VOICE_MAX_MS - elapsed) / 1000));
       btnTranslate.textContent = remain <= 10 ? "松开发送 · " + remain + "s" : "正在聆听…";
       if (elapsed >= VOICE_MAX_MS) stopVoice(false);
     }, 250);
   } catch (err) {
-    const hadVoice = voice && !voice.done && !voice.cancelled;
-    if (voice) {
-      try { voice.ws.close(); } catch { /* 忽略 */ }
-      cleanupVoice();
-    }
-    setVoiceUI(false);
-    if (err && err.message === "unsupported") {
+    const wasCurrent = voice === session;
+    const shouldNotify = wasCurrent && !session.done && !session.cancelled && !cancelVoiceStart;
+    try { session.ws && session.ws.close(); } catch { /* 忽略 */ }
+    cleanupVoice(session);
+    if (wasCurrent) setVoiceUI(false);
+    if (shouldNotify && err && err.message === "unsupported") {
       showToast("当前浏览器不支持语音输入，请升级浏览器", true);
-    } else if (hadVoice && !cancelVoiceStart) {
-      // 仅在确属用户可见故障时提示；启动窗口内主动取消不报错
+    } else if (shouldNotify) {
       showToast("语音服务连接失败，请稍后重试", true);
     }
   } finally {
@@ -522,12 +528,12 @@ input.addEventListener("input", refreshMeta);
 
 // 翻译按钮：单击=翻译，长按=语音输入（鼠标与触摸统一走 Pointer Events）
 btnTranslate.addEventListener("pointerdown", (e) => {
-  if (translating || voice || voiceStarting) return;
+  if (activePointerId !== null || translating || voice || voiceStarting) return;
   e.preventDefault();
   activePointerId = e.pointerId;
-  // 在用户手势上下文内创建/恢复常驻 AudioContext（iOS 硬性要求）
+  // 在用户手势上下文内创建/恢复 AudioContext（iOS 硬性要求）
   getSharedAudioCtx();
-  // 按下即预热：WS 建连 + worklet 预载 +（已授权时）麦克风，与 500ms 阈值并行
+  // 按下只预热连接和模块；达到长按阈值后才申请麦克风
   prepareVoice();
   try { btnTranslate.setPointerCapture(e.pointerId); } catch { /* 忽略 */ }
   pressTimer = setTimeout(() => {
@@ -563,6 +569,25 @@ btnTranslate.addEventListener("pointercancel", (e) => {
 });
 
 btnTranslate.addEventListener("contextmenu", (e) => e.preventDefault());
+
+window.addEventListener("pagehide", () => {
+  cancelVoiceStart = true;
+  if (pressTimer) {
+    clearTimeout(pressTimer);
+    pressTimer = null;
+  }
+  activePointerId = null;
+  discardVoicePrep();
+  const session = voice;
+  if (session) {
+    session.cancelled = true;
+    session.done = true;
+    try { session.ws && session.ws.close(); } catch { /* 忽略 */ }
+    cleanupVoice(session);
+  } else {
+    closeAudioCtx(sharedAudioCtx);
+  }
+});
 
 btnTranslate.addEventListener("keydown", (e) => {
   if (e.key === "Enter" || e.key === " ") {

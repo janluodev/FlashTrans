@@ -1,19 +1,25 @@
 /* FlashTrans Service Worker：网络优先、缓存兜底（离线可打开界面）；API 请求一律直连不缓存 */
-const CACHE = "flashtrans-v4";
+const CACHE = "flashtrans-v5";
 const ASSETS = ["./", "index.html", "style.css", "app.js", "manifest.json", "recorder-worklet.js"];
 
 self.addEventListener("install", (e) => {
-  e.waitUntil(caches.open(CACHE).then((c) => c.addAll(ASSETS)));
-  self.skipWaiting();
+  e.waitUntil(
+    Promise.all([
+      caches.open(CACHE).then((c) => c.addAll(ASSETS)),
+      self.skipWaiting(),
+    ])
+  );
 });
 
 self.addEventListener("activate", (e) => {
   e.waitUntil(
-    caches
-      .keys()
-      .then((keys) => Promise.all(keys.filter((k) => k !== CACHE).map((k) => caches.delete(k))))
+    Promise.all([
+      caches
+        .keys()
+        .then((keys) => Promise.all(keys.filter((k) => k !== CACHE).map((k) => caches.delete(k)))),
+      self.clients.claim(),
+    ])
   );
-  self.clients.claim();
 });
 
 self.addEventListener("fetch", (e) => {
@@ -26,7 +32,12 @@ self.addEventListener("fetch", (e) => {
         // 只缓存成功响应，避免把 404/500 固化进缓存
         if (resp.ok) {
           const copy = resp.clone();
-          caches.open(CACHE).then((c) => c.put(e.request, copy));
+          e.waitUntil(
+            caches
+              .open(CACHE)
+              .then((c) => c.put(e.request, copy))
+              .catch(() => {})
+          );
         }
         return resp;
       })

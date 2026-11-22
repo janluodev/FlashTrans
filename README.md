@@ -4,7 +4,7 @@
 
 ![FlashTrans 截图](docs/screenshot.png)
 
-**在线使用**：https://www.flashtrans.xyz/
+**在线使用**：https://flashtrans.xyz/
 
 ## 功能
 

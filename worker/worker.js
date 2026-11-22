@@ -30,7 +30,7 @@ function checkRate(ip) {
   const now = Date.now();
   let rec = rateMap.get(ip);
   if (rec && now - rec.dayStart > 86_400_000) {
-    rateMap.delete(ip); // 惰性淘汰，防 Map 无界增长
+    rateMap.delete(ip); // 惰性淘汰过期记录
     rec = undefined;
   }
   if (!rec) {
@@ -72,12 +72,37 @@ function json(data, status, base) {
   return new Response(JSON.stringify(data), { status, headers });
 }
 
+async function readBodyWithLimit(request) {
+  if (!request.body) return "";
+  const reader = request.body.getReader();
+  const chunks = [];
+  let total = 0;
+  for (;;) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    total += value.byteLength;
+    if (total > MAX_BODY_LEN) {
+      await reader.cancel().catch(() => {});
+      return null;
+    }
+    chunks.push(value);
+  }
+  const bytes = new Uint8Array(total);
+  let offset = 0;
+  for (const chunk of chunks) {
+    bytes.set(chunk, offset);
+    offset += chunk.byteLength;
+  }
+  return new TextDecoder("utf-8", { fatal: true }).decode(bytes);
+}
+
 /* ---------------- 豆包流式 ASR 代理（/asr） ----------------
  * 浏览器发裸 PCM（16k/16bit/单声道）+ JSON 控制消息；
  * Worker 负责火山鉴权、二进制帧编解码（无压缩）、配额与收尾时序。
  */
 const ASR_URL = "https://openspeech.bytedance.com/api/v3/sauc/bigmodel_async";
 const ASR_MAX_SESSION_MS = 60_000; // 单会话硬顶 60s
+const ASR_MAX_AUDIO_FRAME_BYTES = 6400; // 与前端 200ms PCM 包一致
 const ASR_DAILY_SECONDS = 1_800; // 每 IP 每日 30 分钟
 
 // ip -> { active, dayStart, daySeconds }（内存近似计数）
@@ -316,11 +341,16 @@ async function handleAsr(request, env, origin) {
         }
         if (ended) return;
       }
+      if (raw.byteLength === 0 || raw.byteLength > ASR_MAX_AUDIO_FRAME_BYTES || raw.byteLength % 2 !== 0) {
+        sendClient({ error: "音频数据格式或大小异常" });
+        end();
+        return;
+      }
       try {
         const f = asrFrame(0x20, 0x00, new Uint8Array(raw));
         volcano.send(f.buffer.slice(f.byteOffset, f.byteOffset + f.byteLength));
         audioFrames += 1;
-        audioBytes += raw.byteLength || 0;
+        audioBytes += raw.byteLength;
       } catch {
         end();
       }
@@ -367,7 +397,11 @@ export default {
 
     let text;
     try {
-      const body = await request.json();
+      const rawBody = await readBodyWithLimit(request);
+      if (rawBody === null) {
+        return json({ error: "请求体过大" }, 413, base);
+      }
+      const body = JSON.parse(rawBody);
       text = typeof body.text === "string" ? body.text : "";
     } catch {
       return json({ error: "请求格式错误" }, 400, base);
@@ -419,7 +453,8 @@ export default {
         msg = "翻译服务繁忙，请稍后重试";
         status = 429;
       }
-      console.log("DeepSeek 上游错误:", dsResp.status, await dsResp.text().catch(() => ""));
+      if (dsResp.body) await dsResp.body.cancel().catch(() => {});
+      console.error(JSON.stringify({ message: "DeepSeek upstream error", status: dsResp.status }));
       return json({ error: msg }, status, base);
     }
 
