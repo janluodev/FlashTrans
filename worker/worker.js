@@ -5,16 +5,17 @@
  */
 
 const DEEPSEEK_URL = "https://api.deepseek.com/chat/completions";
-const MODEL = "deepseek-chat";
+const DEFAULT_MODEL = "deepseek-flash";
 const TEMPERATURE = 0.8;
 
 const MAX_TEXT_LEN = 8000; // 单次输入上限（字符）
 const MAX_BODY_LEN = 65536; // 请求体上限（字节）
 const RATE_PER_MIN = 20; // 每 IP 每分钟上限
 const RATE_PER_DAY = 200; // 每 IP 每天上限
+const DAY_MS = 86_400_000;
 
 const ALLOWED_ORIGINS = [
-  "https://swyu22.github.io",
+  "https://janluodev.github.io",
   "https://www.flashtrans.xyz",
   "https://flashtrans.xyz",
   "http://www.flashtrans.xyz",
@@ -26,18 +27,23 @@ const ALLOWED_ORIGINS = [
 // 每实例内存计数器（多实例下为近似限流，足够挡住常规滥用）
 const rateMap = new Map();
 
+// Map 按 dayStart 的先后插入。连同不再访问的 IP 一起清理，遇到未过期项即止。
+function expireRecords(records, now) {
+  for (const [ip, rec] of records) {
+    if (now - rec.dayStart < DAY_MS) break;
+    if (!rec.activeUntil || rec.activeUntil <= now) records.delete(ip);
+  }
+}
+
 function checkRate(ip) {
   const now = Date.now();
+  expireRecords(rateMap, now);
   let rec = rateMap.get(ip);
-  if (rec && now - rec.dayStart > 86_400_000) {
-    rateMap.delete(ip); // 惰性淘汰过期记录
-    rec = undefined;
-  }
   if (!rec) {
     rec = { minStart: now, minCount: 0, dayStart: now, dayCount: 0 };
     rateMap.set(ip, rec);
   }
-  if (now - rec.minStart > 60_000) {
+  if (now - rec.minStart >= 60_000) {
     rec.minStart = now;
     rec.minCount = 0;
   }
@@ -57,6 +63,7 @@ function detectDirection(text) {
 
 function corsHeaders(origin) {
   const h = {
+    "Vary": "Origin",
     "Access-Control-Allow-Methods": "POST, OPTIONS",
     "Access-Control-Allow-Headers": "Content-Type",
   };
@@ -66,9 +73,21 @@ function corsHeaders(origin) {
   return h;
 }
 
+// 仅限制等待响应头的时间，不掐断已经建立的流或 WebSocket。
+async function fetchWithTimeout(url, init, ms) {
+  const ctrl = new AbortController();
+  const timer = setTimeout(() => ctrl.abort(), ms);
+  try {
+    return await fetch(url, { ...init, signal: ctrl.signal });
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
 function json(data, status, base) {
   const headers = new Headers(base);
   headers.set("Content-Type", "application/json; charset=utf-8");
+  headers.set("Cache-Control", "no-store");
   return new Response(JSON.stringify(data), { status, headers });
 }
 
@@ -101,11 +120,14 @@ async function readBodyWithLimit(request) {
  * Worker 负责火山鉴权、二进制帧编解码（无压缩）、配额与收尾时序。
  */
 const ASR_URL = "https://openspeech.bytedance.com/api/v3/sauc/bigmodel_async";
+const ASR_HANDSHAKE_MS = 10_000;
 const ASR_MAX_SESSION_MS = 60_000; // 单会话硬顶 60s
+const ASR_FINAL_WAIT_MS = 5_000;
 const ASR_MAX_AUDIO_FRAME_BYTES = 6400; // 与前端 200ms PCM 包一致
+const ASR_BYTES_PER_SECOND = 16_000 * 2;
 const ASR_DAILY_SECONDS = 1_800; // 每 IP 每日 30 分钟
 
-// ip -> { active, dayStart, daySeconds }（内存近似计数）
+// ip -> { activeUntil, dayStart, daySeconds }（内存近似计数）
 const asrMap = new Map();
 
 // 构造火山二进制帧：4 字节头 + 4 字节大端长度 + payload
@@ -122,41 +144,41 @@ function asrFrame(headerByte1, headerByte2, payload) {
 
 async function handleAsr(request, env, origin) {
   const base = corsHeaders(origin);
+  if (request.method !== "GET") {
+    return json({ error: "Method not allowed" }, 405, base);
+  }
   if ((request.headers.get("Upgrade") || "").toLowerCase() !== "websocket") {
     return json({ error: "Expected WebSocket" }, 426, base);
   }
   if (origin && !ALLOWED_ORIGINS.includes(origin)) {
     return json({ error: "Forbidden origin" }, 403, base);
   }
+  if (!env.DOUBAO_API_KEY) {
+    return json({ error: "语音服务配置异常，请联系站点管理员" }, 503, base);
+  }
 
   const ip = request.headers.get("CF-Connecting-IP") || "unknown";
   const now = Date.now();
-  let rec = asrMap.get(ip);
-  if (rec && !rec.active && now - rec.dayStart > 86_400_000) {
-    asrMap.delete(ip); // 惰性淘汰
-    rec = undefined;
-  }
-  if (!rec) {
-    rec = { active: false, dayStart: now, daySeconds: 0 };
-    asrMap.set(ip, rec);
-  }
-  if (now - rec.dayStart > 86_400_000) {
-    rec.dayStart = now;
-    rec.daySeconds = 0;
-  }
-  if (rec.active) {
+  expireRecords(asrMap, now);
+  const previous = asrMap.get(ip);
+  if (previous?.activeUntil > now) {
     return json({ error: "已有进行中的语音会话，请稍后再试" }, 429, base);
   }
-  if (rec.daySeconds >= ASR_DAILY_SECONDS) {
+  if (previous?.daySeconds >= ASR_DAILY_SECONDS) {
     return json({ error: "今日语音额度已用完，请明天再试" }, 429, base);
   }
-  // 立即占位，消除并发 upgrade 的 TOCTOU 竞态
-  rec.active = true;
+  // 在首次 await 前独占，运行时中断请求时也会自动过期。旧会话只能释放自己的记录。
+  const rec = {
+    dayStart: previous?.dayStart ?? now,
+    daySeconds: previous?.daySeconds ?? 0,
+    activeUntil: now + ASR_HANDSHAKE_MS + ASR_MAX_SESSION_MS + ASR_FINAL_WAIT_MS,
+  };
+  asrMap.set(ip, rec);
 
   // 出站连接火山（鉴权头只在服务端出现）
   let vsResp;
   try {
-    vsResp = await fetch(ASR_URL, {
+    vsResp = await fetchWithTimeout(ASR_URL, {
       headers: {
         Upgrade: "websocket",
         "X-Api-Key": env.DOUBAO_API_KEY,
@@ -165,201 +187,149 @@ async function handleAsr(request, env, origin) {
         "X-Api-Request-Id": crypto.randomUUID(),
         "X-Api-Sequence": "-1",
       },
-    });
+    }, ASR_HANDSHAKE_MS);
   } catch {
-    rec.active = false;
+    rec.activeUntil = 0;
     return json({ error: "语音识别服务暂不可用，请稍后重试" }, 502, base);
   }
   const volcano = vsResp.webSocket;
   if (!volcano) {
-    rec.active = false;
+    rec.activeUntil = 0;
+    if (vsResp.body) await vsResp.body.cancel().catch(() => {});
     return json({ error: "语音识别服务握手失败" }, 502, base);
   }
 
-  const pair = new WebSocketPair();
-  const client = pair[0];
-  const server = pair[1];
-
   const startedAt = Date.now();
+  const maxMs = Math.min(ASR_MAX_SESSION_MS, (ASR_DAILY_SECONDS - rec.daySeconds) * 1000);
+  const maxBytes = ASR_BYTES_PER_SECOND * maxMs / 1000;
+  let server;
   let ended = false;
   let finishing = false;
-  let audioFrames = 0;
   let audioBytes = 0;
-  // 发送串行链：保证音频帧严格按到达顺序先于末包帧发出
-  //（入站 Blob 的 arrayBuffer() 转换是异步的，文本 stop 若不排队会插队）
-  let sendChain = Promise.resolve();
+  let timer;
 
   const end = () => {
     if (ended) return;
     ended = true;
-    rec.active = false;
-    rec.daySeconds += Math.max(1, Math.round((Date.now() - startedAt) / 1000));
-    clearTimeout(hardTimer);
+    rec.activeUntil = 0;
+    // 快速上传时也按实际 PCM 时长扣减，不能仅依靠连接时长。
+    const elapsed = Math.min(maxMs, Date.now() - startedAt);
+    rec.daySeconds += Math.max(1, Math.ceil(elapsed / 1000), Math.ceil(audioBytes / ASR_BYTES_PER_SECOND));
+    clearTimeout(timer);
     try { volcano.close(1000); } catch { /* 已关闭 */ }
-    try { server.close(1000); } catch { /* 已关闭 */ }
+    try { server?.close(1000); } catch { /* 已关闭 */ }
   };
 
   const sendClient = (obj) => {
-    try { server.send(JSON.stringify(obj)); } catch { /* 已关闭 */ }
+    try { server.send(JSON.stringify(obj)); } catch { end(); }
   };
 
-  const finish = () => {
+  const fail = (error) => {
+    if (ended) return;
+    sendClient({ error });
+    end();
+  };
+
+  const finish = (timeout = false) => {
     if (finishing || ended) return;
     finishing = true;
-    try { volcano.send(asrFrame(0x22, 0x00, new Uint8Array(0))); } catch { /* 已关闭 */ }
-    setTimeout(end, 5_000); // 兜底：正常路径在收到最终包后 end()
+    clearTimeout(timer);
+    if (timeout) sendClient({ type: "timeout" });
+    if (ended) return;
+    timer = setTimeout(() => fail("等待语音识别结果超时，请重试"), ASR_FINAL_WAIT_MS);
+    try {
+      volcano.send(asrFrame(0x22, 0x00, new Uint8Array(0)));
+    } catch {
+      fail("识别服务连接异常");
+    }
   };
 
-  // 60s 硬顶：通知前端后立即进入收尾（排队在在途音频之后）
-  const hardTimer = setTimeout(() => {
-    sendChain = sendChain.then(() => {
-      sendClient({ type: "timeout" });
-      finish();
-    });
-  }, ASR_MAX_SESSION_MS);
-
-  // 先挂火山侧监听，再 accept/send，避免竞态丢帧
-  volcano.addEventListener("message", async (e) => {
+  const onResult = ({ data }) => {
     if (ended) return;
-    let data = e.data;
-    if (typeof data === "string") return;
-    // workerd 新版运行时二进制帧以 Blob 投递（workerd#6615），需转 ArrayBuffer
-    if (typeof Blob !== "undefined" && data instanceof Blob) {
-      try {
-        data = await data.arrayBuffer();
-      } catch {
-        return;
-      }
-      if (ended) return;
-    }
+    const invalid = "识别服务返回了异常数据包";
     const pl = new Uint8Array(data);
-    if (pl.length < 8) return;
+    if (pl.length < 8 || (pl[0] >> 4) !== 1) return fail(invalid);
     const mtype = pl[1] >> 4;
     const flags = pl[1] & 0x0f;
     const view = new DataView(pl.buffer, pl.byteOffset, pl.byteLength);
     let off = (pl[0] & 0x0f) * 4;
-    if (mtype === 0b1001) {
-      if (flags & 0b01) off += 4; // sequence 字段条件存在
-      if (off + 4 > pl.length) {
-        sendClient({ error: "识别服务返回了异常数据包" });
-        end();
-        return;
-      }
-      const psize = view.getUint32(off);
-      off += 4;
-      if (off + psize > pl.length) {
-        sendClient({ error: "识别服务返回了异常数据包" });
-        end();
-        return;
-      }
-      let payload = {};
+    if (off < 4 || off + 4 > pl.length) return fail(invalid);
+    if (mtype === 0b1111) {
+      // 上游错误正文和关闭原因可能含鉴权或账户细节，仅转发错误码。
+      return fail("语音识别错误（" + view.getUint32(off) + "）");
+    }
+    if (mtype !== 0b1001) return;
+    if (flags & 0b01) off += 4; // sequence 字段条件存在
+    if (off + 4 > pl.length) return fail(invalid);
+    const psize = view.getUint32(off);
+    off += 4;
+    if (off + psize > pl.length) return fail(invalid);
+    let payload;
+    try {
+      payload = JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(pl.subarray(off, off + psize)));
+    } catch {
+      return fail(invalid);
+    }
+    if (!payload || typeof payload !== "object") return fail(invalid);
+    const result = payload.result || {};
+    const utt = result.utterances || [];
+    const isFinal = (flags & 0b0010) !== 0;
+    sendClient({
+      text: typeof result.text === "string" ? result.text : "",
+      definite: !!utt[utt.length - 1]?.definite,
+      duration: payload.audio_info?.duration || 0,
+      final: isFinal,
+    });
+    if (isFinal) end();
+  };
+
+  const onAudio = ({ data }) => {
+    if (ended || finishing) return;
+    if (typeof data === "string") {
       try {
-        payload = JSON.parse(new TextDecoder().decode(pl.subarray(off, off + psize)));
-      } catch { /* 忽略损坏包 */ }
-      const result = payload.result || {};
-      const utt = result.utterances || [];
-      // 末包语义由 bit 0b0010 表达（带不带负 sequence 都算）
-      const isFinal = (flags & 0b0010) !== 0;
-      sendClient({
-        text: result.text || "",
-        definite: utt.length ? !!utt[utt.length - 1].definite : false,
-        duration: (payload.audio_info && payload.audio_info.duration) || 0,
-        final: isFinal,
-      });
-      if (isFinal) end();
-    } else if (mtype === 0b1111) {
-      if (off + 8 > pl.length) {
-        sendClient({ error: "识别服务返回了异常数据包" });
-        end();
-        return;
-      }
-      const code = view.getUint32(off);
-      const esize = view.getUint32(off + 4);
-      const msg = new TextDecoder().decode(pl.subarray(off + 8, off + 8 + esize));
-      sendClient({ error: "语音识别错误（" + code + "）：" + msg });
-      end();
+        if (JSON.parse(data)?.type === "stop") finish();
+      } catch { /* 非 JSON 忽略 */ }
+      return;
     }
-  });
-  volcano.addEventListener("close", (e) => {
-    if (!ended) {
-      sendClient({
-        error:
-          "识别服务连接已关闭（code " +
-          (e && e.code) +
-          "）：" +
-          ((e && e.reason) || "无原因"),
-      });
-      end();
+    if (!data.byteLength || data.byteLength > ASR_MAX_AUDIO_FRAME_BYTES || data.byteLength % 2 !== 0) {
+      return fail("音频数据格式或大小异常");
     }
-  });
-  volcano.addEventListener("error", () => {
-    sendClient({ error: "识别服务连接异常" });
-    end();
-  });
+    if (audioBytes + data.byteLength > maxBytes) return finish(true);
+    try {
+      volcano.send(asrFrame(0x20, 0x00, new Uint8Array(data)));
+      audioBytes += data.byteLength;
+      if (audioBytes === maxBytes) finish(true);
+    } catch {
+      fail("识别服务连接异常");
+    }
+  };
 
-  volcano.accept();
-  server.accept();
+  try {
+    const pair = new WebSocketPair();
+    server = pair[1];
+    // accept 前指定二进制类型，同步按序处理音频、stop、最终结果与 close。
+    volcano.binaryType = server.binaryType = "arraybuffer";
+    volcano.addEventListener("message", onResult);
+    volcano.addEventListener("close", () => fail("识别服务连接已关闭"));
+    volcano.addEventListener("error", () => fail("识别服务连接异常"));
+    server.addEventListener("message", onAudio);
+    server.addEventListener("close", end);
+    server.addEventListener("error", end);
+    timer = setTimeout(() => finish(true), maxMs);
+    volcano.accept();
+    server.accept();
 
-  // 首包：识别参数（无压缩 JSON）
-  const initPayload = new TextEncoder().encode(
-    JSON.stringify({
+    const initPayload = new TextEncoder().encode(JSON.stringify({
       user: { uid: "flashtrans-web" },
       audio: { format: "pcm", rate: 16000, bits: 16, channel: 1 },
       request: { model_name: "bigmodel", enable_itn: true, enable_punc: true },
-    })
-  );
-  try {
+    }));
     volcano.send(asrFrame(0x10, 0x10, initPayload));
+    return new Response(null, { status: 101, webSocket: pair[0] });
   } catch {
     end();
     return json({ error: "语音识别服务初始化失败" }, 502, base);
   }
-
-  // 浏览器 -> 火山
-  server.addEventListener("message", (e) => {
-    if (ended) return;
-    const data = e.data;
-    if (typeof data === "string") {
-      let msg = null;
-      try { msg = JSON.parse(data); } catch { /* 非 JSON 忽略 */ }
-      // stop 也排队，保证排在所有在途音频帧之后
-      if (msg && msg.type === "stop") {
-        sendChain = sendChain.then(() => finish());
-      }
-      return;
-    }
-    // 入站二进制帧同样可能以 Blob 投递（workerd#6615），需转 ArrayBuffer
-    const buf = data;
-    sendChain = sendChain.then(async () => {
-      if (ended) return;
-      let raw = buf;
-      if (typeof Blob !== "undefined" && raw instanceof Blob) {
-        try {
-          raw = await raw.arrayBuffer();
-        } catch {
-          return;
-        }
-        if (ended) return;
-      }
-      if (raw.byteLength === 0 || raw.byteLength > ASR_MAX_AUDIO_FRAME_BYTES || raw.byteLength % 2 !== 0) {
-        sendClient({ error: "音频数据格式或大小异常" });
-        end();
-        return;
-      }
-      try {
-        const f = asrFrame(0x20, 0x00, new Uint8Array(raw));
-        volcano.send(f.buffer.slice(f.byteOffset, f.byteOffset + f.byteLength));
-        audioFrames += 1;
-        audioBytes += raw.byteLength;
-      } catch {
-        end();
-      }
-    });
-  });
-  server.addEventListener("close", end);
-  server.addEventListener("error", end);
-
-  return new Response(null, { status: 101, webSocket: client });
 }
 
 export default {
@@ -367,8 +337,12 @@ export default {
     const origin = request.headers.get("Origin") || "";
     const base = corsHeaders(origin);
 
-    if (new URL(request.url).pathname === "/asr") {
+    const { pathname } = new URL(request.url);
+    if (pathname === "/asr") {
       return handleAsr(request, env, origin);
+    }
+    if (pathname !== "/") {
+      return json({ error: "Not found" }, 404, base);
     }
 
     if (request.method === "OPTIONS") {
@@ -406,29 +380,34 @@ export default {
     } catch {
       return json({ error: "请求格式错误" }, 400, base);
     }
+    if (text.length > MAX_TEXT_LEN) {
+      // 兼容既有客户端，避免截断 emoji 等字符的 UTF-16 代理对。
+      text = text.slice(0, MAX_TEXT_LEN).replace(/[\uD800-\uDBFF]$/, "");
+    }
     if (!text.trim()) {
       return json({ error: "请输入要翻译的内容" }, 400, base);
-    }
-    if (text.length > MAX_TEXT_LEN) {
-      text = text.slice(0, MAX_TEXT_LEN);
     }
 
     const systemPrompt =
       detectDirection(text) === "zh2en" ? env.PROMPT_ZH2EN : env.PROMPT_EN2ZH;
+    if (!env.DEEPSEEK_API_KEY || !systemPrompt) {
+      return json({ error: "翻译服务配置异常，请联系站点管理员" }, 503, base);
+    }
 
     // 用标签包裹待译文本，配合提示词防止原文被当作指令执行
     const userContent = "<source_text>\n" + text + "\n</source_text>";
 
     let dsResp;
     try {
-      dsResp = await fetch(DEEPSEEK_URL, {
+      dsResp = await fetchWithTimeout(DEEPSEEK_URL, {
         method: "POST",
         headers: {
           Authorization: `Bearer ${env.DEEPSEEK_API_KEY}`,
           "Content-Type": "application/json",
         },
         body: JSON.stringify({
-          model: MODEL,
+          model: env.DEEPSEEK_MODEL || DEFAULT_MODEL,
+          thinking: { type: "disabled" },
           temperature: TEMPERATURE,
           stream: true,
           messages: [
@@ -436,12 +415,13 @@ export default {
             { role: "user", content: userContent },
           ],
         }),
-      });
+      }, 20_000);
     } catch {
       return json({ error: "翻译服务暂时不可用，请稍后重试" }, 502, base);
     }
 
-    if (!dsResp.ok) {
+    const contentType = dsResp.headers.get("Content-Type") || "";
+    if (!dsResp.ok || !dsResp.body || !/^text\/event-stream(?:\s*;|$)/i.test(contentType)) {
       // 上游错误细节（余额/限流等账户状态）不透传给匿名客户端，仅按状态码映射
       let msg = "翻译服务暂时不可用，请稍后重试";
       let status = 502;
@@ -460,7 +440,7 @@ export default {
 
     const headers = new Headers(base);
     headers.set("Content-Type", "text/event-stream; charset=utf-8");
-    headers.set("Cache-Control", "no-cache");
+    headers.set("Cache-Control", "no-store, no-transform");
     return new Response(dsResp.body, { status: 200, headers });
   },
 };
