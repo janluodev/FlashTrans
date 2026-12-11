@@ -112,7 +112,7 @@ async function readBodyWithLimit(request) {
     bytes.set(chunk, offset);
     offset += chunk.byteLength;
   }
-  return new TextDecoder("utf-8", { fatal: true }).decode(bytes);
+  return new TextDecoder("utf-8", { fatal: true, ignoreBOM: false }).decode(bytes);
 }
 
 /* ---------------- 豆包流式 ASR 代理（/asr） ----------------
@@ -266,7 +266,7 @@ async function handleAsr(request, env, origin) {
     if (off + psize > pl.length) return fail(invalid);
     let payload;
     try {
-      payload = JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(pl.subarray(off, off + psize)));
+      payload = JSON.parse(new TextDecoder("utf-8", { fatal: true, ignoreBOM: false }).decode(pl.subarray(off, off + psize)));
     } catch {
       return fail(invalid);
     }
