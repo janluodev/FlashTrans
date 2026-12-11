@@ -6,7 +6,7 @@
   --blue-weak: #eff6ff;
   --ink: #1e293b;
   --ink-weak: #64748b;
-  --ink-faint: #94a3b8;
+  --ink-faint: #5f6f85;
   --line: #dbe4f0;
   --line-focus: rgba(37, 99, 235, 0.08);
   --danger: #dc2626;
@@ -74,6 +74,7 @@ body {
 }
 
 .panel {
+  min-width: 0;
   border: 1px solid var(--line);
   border-radius: 12px;
   background: #ffffff;
@@ -113,6 +114,7 @@ body {
 .status { font-size: 12px; color: var(--blue); }
 
 textarea {
+  min-width: 0;
   flex: 1;
   border: none;
   outline: none;
@@ -125,7 +127,7 @@ textarea {
   background: transparent;
 }
 
-textarea::placeholder { color: var(--ink-faint); }
+textarea::placeholder { color: var(--ink-faint); opacity: 1; }
 
 .output {
   flex: 1;
@@ -134,12 +136,12 @@ textarea::placeholder { color: var(--ink-faint); }
   line-height: 1.8;
   overflow-y: auto;
   white-space: pre-wrap;
-  word-break: break-word;
+  overflow-wrap: anywhere;
   color: var(--ink);
   background: #f6f8fa;
 }
 
-.output .placeholder { color: #a8c0e8; }
+.output .placeholder { color: var(--ink-faint); }
 
 .panel-foot {
   display: flex;
@@ -177,6 +179,7 @@ textarea::placeholder { color: var(--ink-faint); }
 .btn-icon:active { transform: scale(0.94); }
 
 .char-count { font-size: 12px; color: var(--ink-faint); }
+.char-count.over-limit { color: var(--danger); font-weight: 600; }
 
 /* 翻译按钮行 */
 .translate-row {
@@ -203,7 +206,6 @@ textarea::placeholder { color: var(--ink-faint); }
   border: none;
   border-radius: 8px;
   padding: 11px 52px;
-  cursor: pointer;
   transition: background 0.15s ease, transform 0.1s ease;
 }
 
@@ -229,6 +231,11 @@ textarea::placeholder { color: var(--ink-faint); }
 }
 
 .btn-primary.recording:hover { background: var(--danger); }
+
+@media (prefers-reduced-motion: reduce) {
+  .btn-primary.recording { animation: none; }
+  .btn-primary:active, .btn-icon:active { transform: none; }
+}
 
 @keyframes rec-pulse {
   0%, 100% { opacity: 1; }
@@ -316,6 +323,7 @@ textarea::placeholder { color: var(--ink-faint); }
     font-size: 16px;
     padding: 12px;
   }
+  .output { max-height: max(150px, 35vh); }
 
   /* 触控目标放大 */
   .btn-icon { width: 34px; height: 34px; }
@@ -324,6 +332,7 @@ textarea::placeholder { color: var(--ink-faint); }
   /* 翻译按钮下移并放大 50% */
   .translate-row { padding: 48px 24px 24px; gap: 6px; }
   .btn-primary { padding: 13px 59px; font-size: 20px; letter-spacing: 6px; }
+  .btn-primary.recording { padding-inline: 28px; }
   .kbd-hint { display: none; }
 
   .toast { bottom: 24px; }

@@ -1,0 +1,16 @@
+{
+  "name": "flashtrans",
+  "private": true,
+  "scripts": {
+    "test": "node --test tests/*.test.mjs",
+    "coverage": "node --test --experimental-test-coverage --test-coverage-include=app.js --test-coverage-include=recorder-worklet.js --test-coverage-include=sw.js --test-coverage-include=worker/worker.js tests/*.test.mjs",
+    "test:worker": "npm --prefix worker test",
+    "test:browser": "node tests/e2e/smoke.mjs chromium && node tests/e2e/smoke.mjs webkit",
+    "test:chromium": "node tests/e2e/smoke.mjs chromium",
+    "test:webkit": "node tests/e2e/smoke.mjs webkit",
+    "browsers": "playwright install"
+  },
+  "devDependencies": {
+    "playwright": "1.65.0"
+  }
+}

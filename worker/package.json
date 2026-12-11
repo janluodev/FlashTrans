@@ -1,6 +1,10 @@
 {
   "type": "module",
+  "scripts": {
+    "test": "workerd test --no-verbose ../tests/workerd/config.capnp",
+    "check": "wrangler deploy --dry-run"
+  },
   "devDependencies": {
-    "wrangler": "^4.166.0"
+    "wrangler": "^4.171.0"
   }
 }

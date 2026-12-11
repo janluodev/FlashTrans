@@ -13,7 +13,7 @@
   <meta name="apple-mobile-web-app-capable" content="yes">
   <meta name="apple-mobile-web-app-status-bar-style" content="default">
   <meta name="apple-mobile-web-app-title" content="FlashTrans">
-  <link rel="stylesheet" href="style.css?v=20260922">
+  <link rel="stylesheet" href="style.css?v=20261212">
 </head>
 <body>
   <header class="site-header">
@@ -30,10 +30,10 @@
   <main class="panels">
     <section class="panel panel-output">
       <div class="panel-head">
-        <span class="panel-title">译文</span>
-        <span class="status" id="status"></span>
+        <span class="panel-title" id="outputLabel">译文</span>
+        <span class="status" id="status" role="status"></span>
       </div>
-      <div class="output" id="output" aria-live="polite"><span class="placeholder">译文将在此显示</span></div>
+      <div class="output" id="output" role="region" aria-labelledby="outputLabel" aria-live="polite" tabindex="0"><span class="placeholder">译文将在此显示</span></div>
       <div class="panel-foot">
         <div class="btn-group">
           <button type="button" id="btnCopyOutput" class="btn-icon" title="复制译文" aria-label="复制译文">
@@ -45,10 +45,10 @@
 
     <section class="panel panel-input">
       <div class="panel-head">
-        <span class="panel-title">原文</span>
+        <label class="panel-title" for="input">原文</label>
         <span class="direction-tag idle" id="directionTag">自动检测</span>
       </div>
-      <textarea id="input" placeholder="输入中文或英文，自动识别并互译" spellcheck="false" autofocus></textarea>
+      <textarea id="input" aria-describedby="directionTag charCount" placeholder="输入中文或英文，自动识别并互译" spellcheck="false" autofocus></textarea>
       <div class="panel-foot">
         <div class="btn-group">
           <button type="button" id="btnPaste" class="btn-icon" title="粘贴" aria-label="粘贴">
@@ -67,13 +67,13 @@
   </main>
 
   <div class="translate-row">
-    <button type="button" id="btnTranslate" class="btn-primary">翻 译</button>
-    <span class="hint">单击翻译 · 长按语音输入<span class="kbd-hint"> · Ctrl / ⌘ + Enter</span></span>
+    <button type="button" id="btnTranslate" class="btn-primary" aria-describedby="translateHint" aria-keyshortcuts="Control+Enter Meta+Enter">翻 译</button>
+    <span class="hint" id="translateHint">单击翻译 · 长按语音输入<span class="kbd-hint"> · Ctrl / ⌘ + Enter</span></span>
   </div>
   </div>
 
   <div id="toast" class="toast" role="status"></div>
 
-  <script src="app.js?v=20261122"></script>
+  <script src="app.js?v=20261212.1"></script>
 </body>
 </html>
